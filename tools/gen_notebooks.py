@@ -5,7 +5,22 @@ ROOT = r'D:\UTE\NCKH_2'
 def md(t):  return {"cell_type": "markdown", "metadata": {}, "source": t.strip('\n').splitlines(True)}
 def code(t): return {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [], "source": t.strip('\n').splitlines(True)}
 
+DISCONNECT_CELLS = [
+    md("## Tự động ngắt GPU khi chạy xong (tiết kiệm đơn vị Colab Pro)\n\nĐặt `AUTO_DISCONNECT = True` khi treo máy chạy qua đêm. Code sẽ chờ đồng bộ Google Drive xong rồi mới ngắt GPU."),
+    code("""AUTO_DISCONNECT = False  # đổi thành True khi chạy qua đêm / không ngồi canh
+
+if AUTO_DISCONNECT:
+    import time
+    from google.colab import drive, runtime
+    print('Đang đồng bộ Google Drive trước khi ngắt GPU...')
+    time.sleep(15)
+    drive.flush_and_unmount()
+    time.sleep(5)
+    runtime.unassign()"""),
+]
+
 def save(path, cells):
+    cells = list(cells) + DISCONNECT_CELLS
     nb = {"cells": cells, "metadata": {"accelerator": "GPU", "colab": {"provenance": []},
           "kernelspec": {"display_name": "Python 3", "name": "python3"}, "language_info": {"name": "python"}},
           "nbformat": 4, "nbformat_minor": 0}
