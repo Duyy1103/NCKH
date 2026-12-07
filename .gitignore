@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pth
+*.pt
+*.ckpt
+*.jpg
+*.png
+datasets/
+runs/
+checkpoints/
+.ipynb_checkpoints/
+
+# Tài liệu cá nhân / bản quyền - không đưa lên repo public
+*.docx
+*.pdf
+paper.txt
