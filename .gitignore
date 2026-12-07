@@ -14,3 +14,5 @@ checkpoints/
 *.docx
 *.pdf
 paper.txt
+
+_smoke/
