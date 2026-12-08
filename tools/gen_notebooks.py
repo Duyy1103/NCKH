@@ -180,7 +180,7 @@ save('04_optuna/04_optuna_tuning_ours.ipynb', [
     md("## Bước B. Kết nối Drive và chép dữ liệu (không chép test)"), drive_cell("('train', 'val')"),
     md("""## Bước C. Không gian tìm kiếm
 Sửa `BETA_LO/BETA_HI` theo gợi ý ở notebook **03c** (phân vị 95 của `|p1−p2|`)."""),
-    code("""BETA_LO, BETA_HI = 2.0, 12.0
+    code("""BETA_LO, BETA_HI = 5.0, 150.0
 N_TRIALS = 20
 ITERS, RAMPUP = 4000, 1500
 
@@ -195,7 +195,7 @@ data = L.build_data(cfg0, DATA_DIR, OUT_ROOT)
 def objective(trial):
     params = dict(lr=trial.suggest_float('lr', 5e-5, 3e-4, log=True),
                   w_max=trial.suggest_float('w_max', 0.05, 1.0, log=True),
-                  beta=trial.suggest_float('beta', BETA_LO, BETA_HI),
+                  beta=trial.suggest_float('beta', BETA_LO, BETA_HI, log=True),
                   T=trial.suggest_float('T', 0.1, 0.5),
                   cutmix_prob=trial.suggest_float('cutmix_prob', 0.3, 0.8))
     cfg = L.make_cfg('ours', labeled_ratio=0.10, iters=ITERS, rampup_iters=RAMPUP, eval_every=500, save_ckpt=False, **params)
