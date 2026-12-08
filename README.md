@@ -12,7 +12,8 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `03_ablation/` | `03a` base, `03b` M1, `03c` M2, `03d` M3 | **Bước 3** — ablation cộng dồn, 5k iter, 10% nhãn |
 | `04_optuna/` | `04_optuna_tuning_ours` | **Bước 4** — Optuna cho mô hình đề xuất |
 | `05_final/` | `05a`–`05d` huấn luyện, `05e` đánh giá | **Bước 5** — chạy chính thức + test ISIC + PH2 |
-| `tools/` | `gen_notebooks.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
+| `06_uncertainty_study/` | `06a` đánh giá bất định & chi phí, `06b` ablation công thức bất định | **Bước 6** — kiểm chứng RQ2/RQ3 (AUROC, loại 5/10/15%, Wilcoxon, Hard vs Soft, JSD, Entropy) |
+| `tools/` | `gen_notebooks.py`, `gen_notebooks_06.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
 
@@ -32,6 +33,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 3. `03a` → `03b` → `03c` → `03d`; xem bảng ablation ở cuối `03d`, chốt mảnh có ích; xem gợi ý dải β ở cuối `03c`.
 4. `04_optuna_tuning_ours` (sửa `BETA_LO/BETA_HI` theo `03c`).
 5. `05a`, `05b`, `05c`, `05d`, rồi **`05e` cuối cùng**.
+6. `06a_uncertainty_eval_and_cost` (không cần train lại, ~20–30 phút) → `06b_uncertainty_ablation_train` (so sánh Hard vs Soft L1 vs JSD vs L1+Entropy ở 10% nhãn, 15k iter).
 
 ## Ma trận kết quả cần có
 

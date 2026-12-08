@@ -34,6 +34,8 @@ DEFAULT_CFG = dict(
     # --- cờ phương pháp ---
     use_cutmix=False,       # M1: Weak-Strong + CutMix (trộn cả ảnh lẫn nhãn)
     use_uncertainty=False,  # M2: trọng số w = exp(-beta*|p1-p2|) lấy từ Teacher
+    unc_mode='l1',          # 'l1' | 'hard' (loại top unc_drop_frac) | 'jsd' (KL đối xứng) | 'comb' (L1 + Entropy)
+    unc_drop_frac=0.10,     # tỷ lệ pixel loại cứng khi unc_mode='hard'
     # --- huấn luyện ---
     iters=15000, bs_l=12, bs_u=12,
     optim='adamw', lr=2e-4, enc_lr_mult=0.3, wd=1e-4, momentum=0.9,
@@ -272,6 +274,41 @@ def wbce(p, t, w=None):
     if w is None: return l.mean()
     return (l * w).sum() / (w.sum() + 1e-6)
 
+def binary_entropy(p, eps=1e-6):
+    p = p.clamp(eps, 1 - eps)
+    return -(p * torch.log(p) + (1 - p) * torch.log(1 - p))
+
+def jsd_binary(p1, p2, eps=1e-6):
+    """Jensen-Shannon Divergence (KL đối xứng, ổn định số, nằm trong [0, ln 2])."""
+    p1, p2 = p1.clamp(eps, 1 - eps), p2.clamp(eps, 1 - eps)
+    m = 0.5 * (p1 + p2)
+    kl1 = p1 * torch.log(p1 / m) + (1 - p1) * torch.log((1 - p1) / (1 - m))
+    kl2 = p2 * torch.log(p2 / m) + (1 - p2) * torch.log((1 - p2) / (1 - m))
+    return (0.5 * (kl1 + kl2)).clamp_min(0.0)
+
+def compute_unc_weight(p1, p2, cfg):
+    """Tính (bản đồ bất định u, bản đồ trọng số w) theo cfg['unc_mode']."""
+    mode = cfg.get('unc_mode', 'l1')
+    pm = 0.5 * (p1 + p2)
+    if mode == 'jsd':
+        u = jsd_binary(p1, p2)
+    elif mode == 'comb':
+        u_l1 = (p1 - p2).abs()
+        u_ent = binary_entropy(pm) / math.log(2.0)   # chuẩn hoá về [0, 1]
+        u = 0.5 * u_l1 + 0.5 * u_ent
+    else:                                            # 'l1' hoặc 'hard'
+        u = (p1 - p2).abs()
+    if not cfg.get('use_uncertainty', False):
+        return u, torch.ones_like(u)
+    if mode == 'hard':                               # lọc ngưỡng cứng: loại top unc_drop_frac mỗi ảnh
+        q = 1.0 - float(cfg.get('unc_drop_frac', 0.10))
+        flat = u.flatten(1)
+        thr = torch.quantile(flat, q, dim=1).view(-1, 1, 1, 1)
+        w = (u <= thr).float()
+    else:
+        w = torch.exp(-cfg['beta'] * u)
+    return u, w
+
 def sharpen(p, T):                                   # Eq.10
     a, b = p ** (1 / T), (1 - p) ** (1 / T); return a / (a + b + 1e-8)
 
@@ -464,10 +501,15 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
             with torch.no_grad(), ac():
                 outs = [teacher(v) for v in views]
             ps = [(sig(a) + sig(b)) / 2 for a, b in outs]
-            us = [(sig(a) - sig(b)).abs() for a, b in outs]
             P = (torch.stack(ps).mean(0) >= H).float()
-            u = torch.stack(us).mean(0)
-            wU = torch.exp(-cfg['beta'] * u) if cfg['use_uncertainty'] else torch.ones_like(u)
+            u_list, w_list = [], []
+            for a, b in outs:
+                ui, wi = compute_unc_weight(sig(a), sig(b), cfg)
+                u_list.append(ui); w_list.append(wi)
+            u = torch.stack(u_list).mean(0)
+            wU = torch.stack(w_list).mean(0)
+            if cfg.get('use_uncertainty', False) and cfg.get('unc_mode', 'l1') == 'hard':
+                wU = (wU >= 0.5).float()
             # ---- 2) dữ liệu trộn + nhãn + bản đồ trọng số ----
             perm = torch.randperm(xl_hat.size(0), device=DEV)
             xl_s, yl_s = xl_hat[perm], yl[perm]
@@ -560,4 +602,134 @@ def summarize_runs(out_root, pattern='*'):
         if len(df) == 0 or 'val_dice' not in df: continue
         r = df.loc[df.val_dice.idxmax()]
         rows.append(dict(run=os.path.basename(d), best_val_dice=r.val_dice, val_iou=r.val_iou, best_iter=int(r.iter), last_iter=int(df.iter.max())))
+    return pd.DataFrame(rows)
+
+# =============================================================================
+# 8. ĐÁNH GIÁ ĐỘ BẤT ĐỊNH, CHI PHÍ & THỐNG KÊ (BƯỚC 6 — RQ2, RQ3)
+# =============================================================================
+@torch.no_grad()
+def evaluate_detailed(model, ds, post=True, amp=True, bs=16):
+    """Trả DataFrame từng ảnh: Dice, IoU, Sens, Spec, HD95, ASD (phục vụ báo cáo + Wilcoxon)."""
+    import pandas as pd
+    model.eval(); rows = []
+    idx = 0
+    for x, y in DataLoader(ds, bs, shuffle=False, num_workers=0):
+        p = (_pred_prob(model, x.to(DEV), amp) > 0.5).cpu().numpy()[:, 0]
+        g = y.numpy()[:, 0] > 0.5
+        for pi, gi in zip(p, g):
+            if post and pi.any(): pi = largest_cc(pi)
+            tp = float((pi & gi).sum()); fp = float((pi & ~gi).sum())
+            fn = float((~pi & gi).sum()); tn = float((~pi & ~gi).sum())
+            dice = (2 * tp + 1e-5) / (2 * tp + fp + fn + 1e-5)
+            iou  = (tp + 1e-5) / (tp + fp + fn + 1e-5)
+            sens = (tp + 1e-5) / (tp + fn + 1e-5)
+            spec = (tn + 1e-5) / (tn + fp + 1e-5)
+            h, a = hd95_asd(pi, gi)
+            rows.append(dict(idx=idx, Dice=100 * dice, IoU=100 * iou,
+                             Sens=100 * sens, Spec=100 * spec, HD95=h, ASD=a))
+            idx += 1
+    return pd.DataFrame(rows)
+
+@torch.no_grad()
+def mc_dropout_predict(model, x, T=8, amp=True):
+    """Chạy T lượt forward có bật Dropout2d (giữ BatchNorm ở eval) -> (mean_prob, var_map)."""
+    model.eval()
+    for m in model.modules():
+        if isinstance(m, (nn.Dropout, nn.Dropout2d, nn.Dropout3d)):
+            m.train()
+    preds = []
+    for _ in range(T):
+        with torch.autocast('cuda', dtype=torch.float16, enabled=amp and DEV == 'cuda'):
+            a, b = model(x)
+        preds.append(0.5 * (torch.sigmoid(a.float()) + torch.sigmoid(b.float())))
+    model.eval()
+    st = torch.stack(preds, 0)
+    return st.mean(0), st.var(0, unbiased=False)
+
+@torch.no_grad()
+def evaluate_uncertainty_suite(model, ds, mc_T=8, drop_fracs=(0.0, 0.05, 0.10, 0.15), amp=True, bs=8):
+    """
+    Đánh giá 4 bản đồ bất định (Dual-L1, Dual-JSD, Entropy, MC-Dropout) trên cùng mô hình:
+      - AUROC & AUPRC phát hiện pixel dự đoán sai (pred != gt)
+      - Đường cong Dice sau khi loại 0%, 5%, 10%, 15% pixel bất định cao nhất (+ Random, Oracle)
+    """
+    import pandas as pd
+    from sklearn.metrics import roc_auc_score, average_precision_score
+    model.eval()
+    methods = ['Dual-L1', 'Dual-JSD', 'Entropy', f'MC-Dropout(T={mc_T})']
+    auroc = {m: [] for m in methods}; auprc = {m: [] for m in methods}
+    rej = {m: {f: [] for f in drop_fracs} for m in methods + ['Random', 'Oracle']}
+    rng = np.random.RandomState(1337)
+
+    for x, y in DataLoader(ds, bs, shuffle=False, num_workers=0):
+        x = x.to(DEV)
+        with torch.autocast('cuda', dtype=torch.float16, enabled=amp and DEV == 'cuda'):
+            a, b = model(x)
+        p1, p2 = torch.sigmoid(a.float()), torch.sigmoid(b.float())
+        pm = 0.5 * (p1 + p2)
+        u_l1  = (p1 - p2).abs()
+        u_jsd = jsd_binary(p1, p2)
+        u_ent = binary_entropy(pm)
+        _, u_mc = mc_dropout_predict(model, x, T=mc_T, amp=amp)
+
+        pm_np = pm.cpu().numpy()[:, 0]; g_np = (y.numpy()[:, 0] > 0.5)
+        maps = {
+            'Dual-L1': u_l1.cpu().numpy()[:, 0],
+            'Dual-JSD': u_jsd.cpu().numpy()[:, 0],
+            'Entropy': u_ent.cpu().numpy()[:, 0],
+            f'MC-Dropout(T={mc_T})': u_mc.cpu().numpy()[:, 0],
+        }
+        for i in range(pm_np.shape[0]):
+            pi = pm_np[i] > 0.5; gi = g_np[i]
+            err = (pi != gi).astype(np.uint8).ravel()
+            has_both = (err.sum() > 0) and (err.sum() < err.size)
+            all_maps = dict(maps)
+            # Random & Oracle cho đường cong loại pixel
+            rand_u = rng.rand(err.size)
+            orac_u = err.astype(np.float32) + 1e-4 * rng.rand(err.size)
+            for m in methods:
+                u_flat = maps[m][i].ravel()
+                if has_both:
+                    auroc[m].append(roc_auc_score(err, u_flat))
+                    auprc[m].append(average_precision_score(err, u_flat))
+                for f in drop_fracs:
+                    keep = np.ones(err.size, dtype=bool) if f == 0 else (u_flat <= np.quantile(u_flat, 1.0 - f))
+                    pf, gf = pi.ravel()[keep], gi.ravel()[keep]
+                    inter = (pf & gf).sum(); union = pf.sum() + gf.sum()
+                    rej[m][f].append(100.0 * (2 * inter + 1e-5) / (union + 1e-5))
+            for m, u_flat in [('Random', rand_u), ('Oracle', orac_u)]:
+                for f in drop_fracs:
+                    keep = np.ones(err.size, dtype=bool) if f == 0 else (u_flat <= np.quantile(u_flat, 1.0 - f))
+                    pf, gf = pi.ravel()[keep], gi.ravel()[keep]
+                    inter = (pf & gf).sum(); union = pf.sum() + gf.sum()
+                    rej[m][f].append(100.0 * (2 * inter + 1e-5) / (union + 1e-5))
+
+    summary_rows = []
+    for m in methods:
+        row = dict(Method=m, AUROC=100 * float(np.mean(auroc[m])), AUPRC=100 * float(np.mean(auprc[m])))
+        for f in drop_fracs:
+            row[f'Dice_drop{int(f*100)}%'] = float(np.mean(rej[m][f]))
+        summary_rows.append(row)
+    rej_df = pd.DataFrame({m: {f'{int(f*100)}%': float(np.mean(rej[m][f])) for f in drop_fracs} for m in rej}).T
+    return pd.DataFrame(summary_rows), rej_df
+
+@torch.no_grad()
+def benchmark_inference(model, img=256, mc_T=8, n_warmup=5, n_runs=30, amp=True):
+    """Đo tốc độ (ms/ảnh, FPS) và đỉnh VRAM (MB): Đa decoder 1 lượt vs MC Dropout T lượt."""
+    import pandas as pd
+    x = torch.randn(1, 3, img, img, device=DEV)
+    rows = []
+    for name, fn in [
+        ('Dual-Decoder (1 pass)', lambda: _pred_prob(model, x, amp)),
+        (f'MC-Dropout ({mc_T} passes)', lambda: mc_dropout_predict(model, x, T=mc_T, amp=amp)),
+    ]:
+        if DEV == 'cuda': torch.cuda.reset_peak_memory_stats(); torch.cuda.synchronize()
+        for _ in range(n_warmup): fn()
+        if DEV == 'cuda': torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(n_runs): fn()
+        if DEV == 'cuda': torch.cuda.synchronize()
+        ms = 1000.0 * (time.perf_counter() - t0) / n_runs
+        vram = torch.cuda.max_memory_allocated() / (1024 ** 2) if DEV == 'cuda' else 0.0
+        rows.append(dict(Method=name, ms_per_img=round(ms, 2), FPS=round(1000.0 / ms, 1), Peak_VRAM_MB=round(vram, 1)))
     return pd.DataFrame(rows)
