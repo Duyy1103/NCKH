@@ -33,6 +33,10 @@ DEFAULT_CFG = dict(
     feat_drop=0.3,
     # --- cờ phương pháp ---
     use_cutmix=False,       # M1: Weak-Strong + CutMix (trộn cả ảnh lẫn nhãn)
+    use_bcp=False,          # BCP (CVPR'23): Bidirectional Copy-Paste 2 chiều (Inward + Outward)
+    bcp_beta=2/3,           # tỷ lệ cạnh hộp cắt trong BCP (mặc định 2/3 như bài báo)
+    bcp_alpha=0.5,          # trọng số vùng nhãn giả khi chạy BCP thuần (use_uncertainty=False)
+    pretrain_iters=0,       # bước tiền huấn luyện Copy-Paste chỉ trên ảnh có nhãn (BCP Sec 3.1.2)
     use_uncertainty=False,  # M2: trọng số w = exp(-beta*|p1-p2|) lấy từ Teacher
     unc_mode='l1',          # 'l1' | 'hard' (loại top unc_drop_frac) | 'jsd' (KL đối xứng) | 'comb' (L1 + Entropy)
     unc_drop_frac=0.10,     # tỷ lệ pixel loại cứng khi unc_mode='hard'
@@ -57,6 +61,9 @@ PRESETS = {
     'm1':            dict(use_cutmix=True),
     'm1m2':          dict(use_cutmix=True, use_uncertainty=True),
     'ours':          dict(use_cutmix=True, use_uncertainty=True, asym=True),
+    # Bước 7 (BCP CVPR'23 & DCPA-Ours + BCP)
+    'bcp_resnet34':  dict(use_bcp=True, use_uncertainty=False, asym=False, w_max=0.0, unsup_bce=0.5, pretrain_iters=1500),
+    'ours_bcp':      dict(use_bcp=True, use_uncertainty=True, asym=True, unsup_bce=0.5, pretrain_iters=1500),
 }
 
 def make_cfg(preset, **kw):
@@ -356,6 +363,15 @@ def cutmix_mask(B, H, W, prob, dev):
             y0, x0 = random.randint(0, H - h), random.randint(0, W - w); m[b, :, y0:y0 + h, x0:x0 + w] = 1
     return m
 
+def bcp_box_mask(B, H, W, beta_ratio, dev):
+    """Mask hình chữ nhật BCP: 1 bên trong hộp kích thước (beta*H x beta*W), 0 bên ngoài."""
+    m = torch.zeros(B, 1, H, W, device=dev)
+    h, w = max(1, int(round(H * beta_ratio))), max(1, int(round(W * beta_ratio)))
+    for b in range(B):
+        y0 = random.randint(0, H - h); x0 = random.randint(0, W - w)
+        m[b, :, y0:y0 + h, x0:x0 + w] = 1.0
+    return m
+
 # =============================================================================
 # 6. ĐÁNH GIÁ
 # =============================================================================
@@ -493,6 +509,19 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
             with ac(): a, b = student(xl_hat)
             p = (sig(a) + sig(b)) / 2
             L_sup = dice_loss(p, yl) + wbce(p, yl); loss = L_sup
+        elif it <= cfg.get('pretrain_iters', 0):
+            # Giai đoạn tiền huấn luyện Copy-Paste chỉ trên ảnh có nhãn (BCP Sec 3.1.2)
+            xl_hat = weak_aug(xl)
+            perm = torch.randperm(xl_hat.size(0), device=DEV)
+            m = bcp_box_mask(xl_hat.size(0), xl_hat.size(2), xl_hat.size(3), cfg.get('bcp_beta', 2 / 3), DEV)
+            xm = xl_hat * (1 - m) + xl_hat[perm] * m
+            ym = yl * (1 - m) + yl[perm] * m
+            with ac(): a, b = student(xm)
+            p = (sig(a) + sig(b)) / 2
+            L_sup = dice_loss(p, ym) + wbce(p, ym)
+            L_unsup = torch.zeros(()); L_con = torch.zeros(()); lam = 0.0; loss = L_sup
+            if it == cfg.get('pretrain_iters', 0) and teacher is not None:
+                teacher.load_state_dict(student.state_dict())
         else:
             xu = next(dl_u)[0].to(DEV, non_blocking=True)
             xl_hat = weak_aug(xl)
@@ -510,43 +539,65 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
             wU = torch.stack(w_list).mean(0)
             if cfg.get('use_uncertainty', False) and cfg.get('unc_mode', 'l1') == 'hard':
                 wU = (wU >= 0.5).float()
+            if cfg.get('use_bcp', False) and not cfg.get('use_uncertainty', False):
+                wU = torch.full_like(u, float(cfg.get('bcp_alpha', 0.5)))
             # ---- 2) dữ liệu trộn + nhãn + bản đồ trọng số ----
             perm = torch.randperm(xl_hat.size(0), device=DEV)
             xl_s, yl_s = xl_hat[perm], yl[perm]
             idx = torch.arange(xu.size(0), device=DEV) % xl_s.size(0)
             mixed = []
-            for k in range(K):
-                if cfg['use_cutmix']:           # M1: Weak(teacher)–Strong(student) + CutMix có trộn nhãn
-                    m = cutmix_mask(xu.size(0), xu.size(2), xu.size(3), cfg['cutmix_prob'], DEV)
-                    xm = strong_aug(xu) * (1 - m) + xl_s[idx] * m
-                    Y = P * (1 - m) + yl_s[idx] * m
-                    Wm = wU * (1 - m) + m                 # vùng lấy từ ảnh có nhãn: w = 1
-                else:                            # DCPA gốc: Mixup, nhãn = P
-                    xm, Y, Wm = mixup(views[k], xl_s, cfg['mix_alpha']), P, wU
-                mixed.append((xm, Y, Wm))
+            if cfg.get('use_bcp', False):
+                # BCP 2 chiều: Outward (labeled trong hộp, unlabeled ngoài) + Inward (unlabeled trong hộp, labeled ngoài)
+                perm2 = torch.randperm(xl_hat.size(0), device=DEV)
+                xl_s2, yl_s2 = xl_hat[perm2], yl[perm2]
+                m_out = bcp_box_mask(xu.size(0), xu.size(2), xu.size(3), cfg.get('bcp_beta', 2 / 3), DEV)
+                m_in  = bcp_box_mask(xu.size(0), xu.size(2), xu.size(3), cfg.get('bcp_beta', 2 / 3), DEV)
+                xu_s1 = strong_aug(xu) if cfg.get('use_uncertainty', False) else views[0]
+                xu_s2 = strong_aug(xu) if cfg.get('use_uncertainty', False) else views[-1]
+                # Chiều ra (Outward): labeled trong hộp (w=1), unlabeled ngoài hộp (w=wU)
+                mixed.append((xu_s1 * (1 - m_out) + xl_s[idx] * m_out,
+                              P * (1 - m_out) + yl_s[idx] * m_out,
+                              wU * (1 - m_out) + m_out))
+                # Chiều vào (Inward): unlabeled trong hộp (w=wU), labeled ngoài hộp (w=1)
+                mixed.append((xl_s2[idx] * (1 - m_in) + xu_s2 * m_in,
+                              yl_s2[idx] * (1 - m_in) + P * m_in,
+                              (1 - m_in) + wU * m_in))
+            else:
+                for k in range(K):
+                    if cfg['use_cutmix']:           # M1: Weak(teacher)–Strong(student) + CutMix có trộn nhãn
+                        m = cutmix_mask(xu.size(0), xu.size(2), xu.size(3), cfg['cutmix_prob'], DEV)
+                        xm = strong_aug(xu) * (1 - m) + xl_s[idx] * m
+                        Y = P * (1 - m) + yl_s[idx] * m
+                        Wm = wU * (1 - m) + m                 # vùng lấy từ ảnh có nhãn: w = 1
+                    else:                            # DCPA gốc: Mixup, nhãn = P
+                        xm, Y, Wm = mixup(views[k], xl_s, cfg['mix_alpha']), P, wU
+                    mixed.append((xm, Y, Wm))
             # ---- 3) student ----
             with ac(): a, b = student(xl_hat)
             p = (sig(a) + sig(b)) / 2
             L_sup = dice_loss(p, yl) + wbce(p, yl)
             L_unsup, L_con = 0, 0
+            n_mix = len(mixed)
             for xm, Y, Wm in mixed:
                 with ac(): a, b = student(xm)
                 p1, p2 = sig(a), sig(b); p = (p1 + p2) / 2
                 lu = dice_loss(p, Y, Wm)
                 if cfg['unsup_bce'] > 0: lu = lu + cfg['unsup_bce'] * wbce(p, Y, Wm)
-                L_unsup = L_unsup + lu / K
+                L_unsup = L_unsup + lu / n_mix
                 s1, s2 = sharpen(p1.detach(), T), sharpen(p2.detach(), T)
-                L_con = L_con + (F.mse_loss(p1, s2) + F.mse_loss(p2, s1)) / K
-            lam = rampup(it, cfg['w_max'], cfg['rampup_iters'])
-            loss = L_sup + L_unsup + lam * L_con
+                L_con = L_con + (F.mse_loss(p1, s2) + F.mse_loss(p2, s1)) / n_mix
+            eff_it = max(1, it - cfg.get('pretrain_iters', 0))
+            lam = rampup(eff_it, cfg['w_max'], cfg['rampup_iters'])
+            loss = (L_unsup if cfg.get('use_bcp', False) and not cfg.get('use_uncertainty', False) else L_sup + L_unsup) + lam * L_con
 
         opt.zero_grad(set_to_none=True); scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
-        if teacher is not None: ema_update(teacher, student, cfg['ema'], it)
+        if teacher is not None and it > cfg.get('pretrain_iters', 0):
+            ema_update(teacher, student, cfg['ema'], it - cfg.get('pretrain_iters', 0))
 
         if it % cfg['eval_every'] == 0 or it == cfg['iters']:
-            ev = teacher if teacher is not None else student
+            ev = teacher if (teacher is not None and it > cfg.get('pretrain_iters', 0)) else student
             d, j = evaluate(ev, data['ds_v'], amp)
-            if not sup_only:
+            if not sup_only and it > cfg.get('pretrain_iters', 0):
                 uu = u.flatten(); u_mean = uu.mean().item(); u_p95 = torch.quantile(uu[::7], 0.95).item()
             if d > best:
                 best = d; _save(BEST, dict(cfg=cfg, state=ev.state_dict(), it=it, val_dice=d))
