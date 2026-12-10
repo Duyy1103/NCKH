@@ -11,10 +11,9 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `02_resnet34_baseline/` | `02a_supervised…`, `02b_dcpa_resnet34…` | **Bước 2** — chuẩn hoá backbone ResNet34 (10% nhãn) |
 | `03_ablation/` | `03a` base, `03b` M1, `03c` M2, `03d` M3 | **Bước 3** — ablation cộng dồn, 5k iter, 10% nhãn |
 | `04_optuna/` | `04_optuna_tuning_ours` | **Bước 4** — Optuna cho mô hình đề xuất |
-| `05_final/` | `05a`–`05d` huấn luyện, `05e` đánh giá | **Bước 5** — chạy chính thức + test ISIC + PH2 |
-| `06_uncertainty_study/` | `06a` đánh giá bất định & chi phí, `06b` ablation công thức bất định | **Bước 6** — kiểm chứng RQ2/RQ3 (AUROC, loại 5/10/15%, Wilcoxon, Hard vs Soft, JSD, Entropy) |
-| `07_bcp_extension/` | `07a` BCP vs Ours+BCP (10%), `07b` chạy đủ 5/10/20% & đánh giá Test/PH2 | **Bước 7** — tích hợp BCP (CVPR'23) 2 chiều vào DCPA-Ours & đối chứng |
-| `tools/` | `gen_notebooks.py`, `gen_notebooks_06.py`, `gen_notebooks_07.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
+| `05_final/` | `05a`–`05d`, `05f` huấn luyện (3 seed), `05e` đánh giá | **Bước 5** — chạy chính thức DCPA-Ours + test ISIC + PH2 |
+| `06_bcp_dcpa/` | `06a` BCP vs DCPA-Ours+BCP (10%), `06b` 5/10/20% + đánh giá tổng hợp, `06c` 3 seed | **Bước 6** — mở rộng tích hợp BCP (CVPR'23) 2 chiều vào DCPA-Ours |
+| `tools/` | `gen_notebooks.py`, `gen_notebooks_06_bcp.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
 
@@ -33,9 +32,8 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 2. `02a`, `02b` (ghi vào `final_supervised_lab10`, `final_dcpa_resnet34_lab10`; Bước 5 dùng lại, không chạy lại).
 3. `03a` → `03b` → `03c` → `03d`; xem bảng ablation ở cuối `03d`, chốt mảnh có ích; xem gợi ý dải β ở cuối `03c`.
 4. `04_optuna_tuning_ours` (sửa `BETA_LO/BETA_HI` theo `03c`).
-5. `05a`, `05b`, `05c`, `05d`, rồi **`05e` cuối cùng**.
-6. `06a_uncertainty_eval_and_cost` (không cần train lại, ~20–30 phút) → `06b_uncertainty_ablation_train` (so sánh Hard vs Soft L1 vs JSD vs L1+Entropy ở 10% nhãn, 15k iter).
-7. `07a_bcp_vs_ours_bcp_10pct` (BCP chuẩn vs DCPA-Ours+BCP ở 10%) → `07b_ours_bcp_5_10_20_and_eval` (5%, 20% + đánh giá ISIC Test & PH2 + Wilcoxon).
+5. `05a`, `05b`, `05c`, `05d`, `05f` (3 seed), rồi **`05e`**.
+6. `06a_bcp_vs_dcpa_bcp_10pct` (BCP chuẩn vs DCPA-Ours+BCP ở 10%) → `06b_dcpa_bcp_5_10_20_and_eval` (5%, 20% + đánh giá 6 metric, Wilcoxon, AUROC, tốc độ trên ISIC Test & PH2) → `06c` (thêm 2 seed nếu muốn `mean ± std`).
 
 ## Ma trận kết quả cần có
 
