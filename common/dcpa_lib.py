@@ -30,6 +30,7 @@ DEFAULT_CFG = dict(
     pretrained=True,        # ImageNet cho ResNet34
     mode='dcpa',            # 'dcpa' | 'supervised'
     asym=False,             # M3: decoder 2 = bilinear + attention gate + feature dropout
+    evidential=False,       # EVIL (CBM'24): Decoder 1 xuất 2 kênh bằng chứng Dirichlet -> u_evid = 2/S
     feat_drop=0.3,
     # --- cờ phương pháp ---
     use_cutmix=False,       # M1: Weak-Strong + CutMix (trộn cả ảnh lẫn nhãn)
@@ -64,6 +65,8 @@ PRESETS = {
     # Bước 7 (BCP CVPR'23 & DCPA-Ours + BCP)
     'bcp_resnet34':  dict(use_bcp=True, use_uncertainty=False, asym=False, w_max=0.0, unsup_bce=0.5, pretrain_iters=1500),
     'ours_bcp':      dict(use_bcp=True, use_uncertainty=True, asym=True, unsup_bce=0.5, pretrain_iters=1500),
+    # Bước 7 (Evidential-DCPA theo EVIL CBM'24 — Q1)
+    'evid_dcpa':     dict(use_cutmix=True, use_uncertainty=True, asym=True, evidential=True, beta=4.0),
 }
 
 def make_cfg(preset, **kw):
@@ -241,7 +244,7 @@ class _ResDecoder(nn.Module):
         return self.out(self.fin(x))
 
 class DualResUNet(nn.Module):
-    def __init__(self, n_dec=2, asym=False, pretrained=True, feat_drop=0.3):
+    def __init__(self, n_dec=2, asym=False, pretrained=True, feat_drop=0.3, evidential=False):
         super().__init__()
         import torchvision
         w = torchvision.models.ResNet34_Weights.IMAGENET1K_V1 if pretrained else None
@@ -249,9 +252,9 @@ class DualResUNet(nn.Module):
         self.stem = nn.Sequential(r.conv1, r.bn1, r.relu)
         self.pool = r.maxpool
         self.l1, self.l2, self.l3, self.l4 = r.layer1, r.layer2, r.layer3, r.layer4
-        self.n_dec = n_dec
-        self.d1 = _ResDecoder('tconv')
-        if n_dec == 2: self.d2 = _ResDecoder('bilinear', attn=asym, drop=feat_drop if asym else 0.0)
+        self.n_dec = n_dec; self.evidential = evidential
+        self.d1 = _ResDecoder('tconv', nc=2 if evidential else 1)
+        if n_dec == 2: self.d2 = _ResDecoder('bilinear', attn=asym, drop=feat_drop if asym else 0.0, nc=1)
     def encoder_params(self):
         return [p for m in (self.stem, self.l1, self.l2, self.l3, self.l4) for p in m.parameters()]
     def decoder_params(self):
@@ -265,7 +268,8 @@ class DualResUNet(nn.Module):
 def build_model(cfg):
     if cfg['arch'] == 'scratch': return ScratchDualUNet()
     return DualResUNet(n_dec=1 if cfg['mode'] == 'supervised' else 2, asym=cfg['asym'],
-                       pretrained=cfg['pretrained'], feat_drop=cfg['feat_drop'])
+                       pretrained=cfg['pretrained'], feat_drop=cfg['feat_drop'],
+                       evidential=cfg.get('evidential', False))
 
 # =============================================================================
 # 4. LOSS & BIẾN ĐỔI
@@ -280,6 +284,38 @@ def wbce(p, t, w=None):
     l = F.binary_cross_entropy(p.clamp(1e-6, 1 - 1e-6), t, reduction='none')
     if w is None: return l.mean()
     return (l * w).sum() / (w.sum() + 1e-6)
+
+def evidential_from_logits(logits):
+    """EVIL (CBM 2024): logits (B,2,H,W) -> (alpha, prob_fg (B,1,H,W), u_evid=2/S (B,1,H,W))."""
+    ev = torch.exp(torch.tanh(logits.float()) / 0.25)
+    alpha = ev + 1.0
+    S = alpha.sum(dim=1, keepdim=True)
+    p_fg = (alpha / S)[:, 1:2]
+    u = 2.0 / S
+    return alpha, p_fg, u
+
+def edl_digamma_loss(alpha, y, w=None, anneal=1.0):
+    """Evidential Digamma Loss + KL regularization (EVIL) cho bài toán nhị phân."""
+    y_oh = torch.cat([1.0 - y, y], dim=1)
+    S = alpha.sum(dim=1, keepdim=True)
+    err = (y_oh * (torch.digamma(S) - torch.digamma(alpha))).sum(dim=1, keepdim=True)
+    # KL(Dir(tilde_alpha) || Dir(1, 1))
+    ta = y_oh + (1.0 - y_oh) * alpha
+    tS = ta.sum(dim=1, keepdim=True)
+    kl = (torch.lgamma(tS) - torch.lgamma(ta).sum(dim=1, keepdim=True) - math.lgamma(2.0)
+          + ((ta - 1.0) * (torch.digamma(ta) - torch.digamma(tS))).sum(dim=1, keepdim=True))
+    loss = err + 0.1 * anneal * kl
+    if w is None: return loss.mean()
+    return (loss * w).sum() / (w.sum() + 1e-6)
+
+def _head_probs(a, b):
+    """Trả (p1, p2, u_evid_or_None) từ cặp logits (a, b) của 2 decoder."""
+    if a.shape[1] == 2:
+        _, p1, u_ev = evidential_from_logits(a)
+    else:
+        p1, u_ev = torch.sigmoid(a.float()), None
+    p2 = torch.sigmoid(b.float()) if b.shape[1] == 1 else evidential_from_logits(b)[1]
+    return p1, p2, u_ev
 
 def binary_entropy(p, eps=1e-6):
     p = p.clamp(eps, 1 - eps)
@@ -378,7 +414,8 @@ def bcp_box_mask(B, H, W, beta_ratio, dev):
 def _pred_prob(model, x, amp):
     with torch.autocast('cuda', dtype=torch.float16, enabled=amp and DEV == 'cuda'):
         a, b = model(x)
-    return (torch.sigmoid(a.float()) + torch.sigmoid(b.float())) / 2
+    p1, p2, _ = _head_probs(a, b)
+    return 0.5 * (p1 + p2)
 
 @torch.no_grad()
 def evaluate(model, ds, amp=True, bs=16):
@@ -529,12 +566,17 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
             # ---- 1) nhãn giả + độ bất định từ TEACHER (trên view yếu) ----
             with torch.no_grad(), ac():
                 outs = [teacher(v) for v in views]
-            ps = [(sig(a) + sig(b)) / 2 for a, b in outs]
-            P = (torch.stack(ps).mean(0) >= H).float()
-            u_list, w_list = [], []
+            ps, u_list, w_list = [], [], []
             for a, b in outs:
-                ui, wi = compute_unc_weight(sig(a), sig(b), cfg)
+                p1_t, p2_t, u_ev_t = _head_probs(a, b)
+                ps.append(0.5 * (p1_t + p2_t))
+                if u_ev_t is not None:
+                    ui = 0.5 * u_ev_t + 0.5 * (p1_t - p2_t).abs()
+                    wi = torch.exp(-cfg['beta'] * ui) if cfg.get('use_uncertainty', False) else torch.ones_like(ui)
+                else:
+                    ui, wi = compute_unc_weight(p1_t, p2_t, cfg)
                 u_list.append(ui); w_list.append(wi)
+            P = (torch.stack(ps).mean(0) >= H).float()
             u = torch.stack(u_list).mean(0)
             wU = torch.stack(w_list).mean(0)
             if cfg.get('use_uncertainty', False) and cfg.get('unc_mode', 'l1') == 'hard':
@@ -573,16 +615,25 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
                         xm, Y, Wm = mixup(views[k], xl_s, cfg['mix_alpha']), P, wU
                     mixed.append((xm, Y, Wm))
             # ---- 3) student ----
+            anneal = min(1.0, it / max(cfg['rampup_iters'], 1))
             with ac(): a, b = student(xl_hat)
-            p = (sig(a) + sig(b)) / 2
-            L_sup = dice_loss(p, yl) + wbce(p, yl)
+            if a.shape[1] == 2:
+                alpha1_l, pl1, _ = evidential_from_logits(a); pl2 = sig(b); p = 0.5 * (pl1 + pl2)
+                L_sup = dice_loss(p, yl) + 0.5 * edl_digamma_loss(alpha1_l, yl, anneal=anneal) + 0.5 * wbce(pl2, yl)
+            else:
+                p = (sig(a) + sig(b)) / 2
+                L_sup = dice_loss(p, yl) + wbce(p, yl)
             L_unsup, L_con = 0, 0
             n_mix = len(mixed)
             for xm, Y, Wm in mixed:
                 with ac(): a, b = student(xm)
-                p1, p2 = sig(a), sig(b); p = (p1 + p2) / 2
-                lu = dice_loss(p, Y, Wm)
-                if cfg['unsup_bce'] > 0: lu = lu + cfg['unsup_bce'] * wbce(p, Y, Wm)
+                if a.shape[1] == 2:
+                    alpha1_u, p1, _ = evidential_from_logits(a); p2 = sig(b); p = 0.5 * (p1 + p2)
+                    lu = dice_loss(p, Y, Wm) + 0.25 * edl_digamma_loss(alpha1_u, Y, Wm, anneal=anneal)
+                else:
+                    p1, p2 = sig(a), sig(b); p = (p1 + p2) / 2
+                    lu = dice_loss(p, Y, Wm)
+                    if cfg['unsup_bce'] > 0: lu = lu + cfg['unsup_bce'] * wbce(p, Y, Wm)
                 L_unsup = L_unsup + lu / n_mix
                 s1, s2 = sharpen(p1.detach(), T), sharpen(p2.detach(), T)
                 L_con = L_con + (F.mse_loss(p1, s2) + F.mse_loss(p2, s1)) / n_mix
@@ -692,7 +743,8 @@ def mc_dropout_predict(model, x, T=8, amp=True):
     for _ in range(T):
         with torch.autocast('cuda', dtype=torch.float16, enabled=amp and DEV == 'cuda'):
             a, b = model(x)
-        preds.append(0.5 * (torch.sigmoid(a.float()) + torch.sigmoid(b.float())))
+        p1, p2, _ = _head_probs(a, b)
+        preds.append(0.5 * (p1 + p2))
     model.eval()
     st = torch.stack(preds, 0)
     return st.mean(0), st.var(0, unbiased=False)
@@ -707,7 +759,8 @@ def evaluate_uncertainty_suite(model, ds, mc_T=8, drop_fracs=(0.0, 0.05, 0.10, 0
     import pandas as pd
     from sklearn.metrics import roc_auc_score, average_precision_score
     model.eval()
-    methods = ['Dual-L1', 'Dual-JSD', 'Entropy', f'MC-Dropout(T={mc_T})']
+    has_evid = getattr(model, 'evidential', False)
+    methods = ['Dual-L1', 'Dual-JSD', 'Entropy'] + (['Evidential(2/S)', 'Evid+L1'] if has_evid else []) + [f'MC-Dropout(T={mc_T})']
     auroc = {m: [] for m in methods}; auprc = {m: [] for m in methods}
     rej = {m: {f: [] for f in drop_fracs} for m in methods + ['Random', 'Oracle']}
     rng = np.random.RandomState(1337)
@@ -716,7 +769,7 @@ def evaluate_uncertainty_suite(model, ds, mc_T=8, drop_fracs=(0.0, 0.05, 0.10, 0
         x = x.to(DEV)
         with torch.autocast('cuda', dtype=torch.float16, enabled=amp and DEV == 'cuda'):
             a, b = model(x)
-        p1, p2 = torch.sigmoid(a.float()), torch.sigmoid(b.float())
+        p1, p2, u_ev = _head_probs(a, b)
         pm = 0.5 * (p1 + p2)
         u_l1  = (p1 - p2).abs()
         u_jsd = jsd_binary(p1, p2)
@@ -730,6 +783,9 @@ def evaluate_uncertainty_suite(model, ds, mc_T=8, drop_fracs=(0.0, 0.05, 0.10, 0
             'Entropy': u_ent.cpu().numpy()[:, 0],
             f'MC-Dropout(T={mc_T})': u_mc.cpu().numpy()[:, 0],
         }
+        if has_evid and u_ev is not None:
+            maps['Evidential(2/S)'] = u_ev.cpu().numpy()[:, 0]
+            maps['Evid+L1'] = (0.5 * u_ev + 0.5 * u_l1).cpu().numpy()[:, 0]
         for i in range(pm_np.shape[0]):
             pi = pm_np[i] > 0.5; gi = g_np[i]
             err = (pi != gi).astype(np.uint8).ravel()

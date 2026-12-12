@@ -11,8 +11,9 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `02_resnet34_baseline/` | `02a_supervised…`, `02b_dcpa_resnet34…` | **Bước 2** — chuẩn hoá backbone ResNet34 (10% nhãn) |
 | `03_ablation/` | `03a` base, `03b` M1, `03c` M2, `03d` M3 | **Bước 3** — ablation cộng dồn, 5k iter, 10% nhãn |
 | `04_optuna/` | `04_optuna_tuning_ours` | **Bước 4** — Optuna cho mô hình đề xuất |
-| `05_final/` | `05a`–`05d`, `05f` huấn luyện (3 seed), **`05e` đánh giá tổng hợp toàn bộ báo cáo** | **Bước 5** — chạy chính thức + xuất toàn bộ 5 bảng & hình cho ISIC Test + PH2 |
+| `05_final/` | `05a`–`05d`, `05f` huấn luyện (3 seed), **`05e` đánh giá tổng hợp**, `05g` đánh giá ISIC 2016/2017 | **Bước 5** — chạy chính thức + xuất toàn bộ bảng & hình cho ISIC + PH2 |
 | `06_bcp_dcpa/` | `06a` BCP vs DCPA-Ours+BCP (10%) | **Bước 6** — đối chứng BCP (CVPR'23) 2 chiều với DCPA-Ours ở 10% nhãn |
+| `07_evidential_dcpa/` | `07_evidential_dcpa_10pct` | **Bước 7** — Evidential-DCPA (ghép EVIL CBM'24 Q1 vào DCPA-Ours, 10% nhãn) |
 | `tools/` | `gen_notebooks.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
@@ -33,7 +34,8 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 3. `03a` → `03b` → `03c` → `03d`; xem bảng ablation ở cuối `03d`, chốt mảnh có ích; xem gợi ý dải β ở cuối `03c`.
 4. `04_optuna_tuning_ours` (sửa `BETA_LO/BETA_HI` theo `03c`).
 5. `05a`, `05b`, `05c`, `05d`, `05f` (3 seed), `06a` (đối chứng BCP 10%).
-6. Cuối cùng chạy duy nhất **`05e_evaluate_test_ph2.ipynb`** (~25–30 phút, không train thêm) để xuất toàn bộ 5 bảng CSV + biểu đồ + hình trực quan vào `OUT_ROOT/final_report/`.
+6. Cuối cùng chạy **`05e_evaluate_test_ph2.ipynb`** (ISIC 2018 + PH2) và **`05g_evaluate_isic2016_2017.ipynb`** (ISIC 2016 + 2017).
+7. *(Mở rộng Q1)* `07_evidential_dcpa/07_evidential_dcpa_10pct.ipynb`: thử nghiệm **Evidential-DCPA** (EVIL CBM'24) ở 10% nhãn và so sánh trực tiếp Dice + AUROC bất định 1 lượt.
 
 ## Ma trận kết quả cần có
 
