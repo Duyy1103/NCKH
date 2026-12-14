@@ -265,8 +265,55 @@ class DualResUNet(nn.Module):
         a = self.d1(f)
         return (a, self.d2(f)) if self.n_dec == 2 else (a, a)
 
+# ---- 3c. ConvNeXt-Tiny + 2 decoder (Backbone-Agnostic Study) ----
+class _ConvNeXtDecoder(nn.Module):
+    """enc: 96(/4) 192(/8) 384(/16) 768(/32) -> logits full-res."""
+    def __init__(self, mode, attn=False, drop=0.0, nc=1):
+        super().__init__()
+        self.u3 = _ResUp(768, 384, 256, mode, attn)
+        self.u2 = _ResUp(256, 192, 128, mode, attn)
+        self.u1 = _ResUp(128, 96, 64, mode, attn)
+        self.up2 = _block(64, 32)
+        self.fin = _block(32, 32)
+        self.out = nn.Conv2d(32, nc, 1)
+        self.drop = nn.Dropout2d(drop) if drop > 0 else nn.Identity()
+    def forward(self, f):
+        f = [self.drop(t) for t in f]
+        x = self.u3(f[3], f[2]); x = self.u2(x, f[1]); x = self.u1(x, f[0])
+        x = self.up2(F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False))
+        x = self.fin(F.interpolate(x, scale_factor=2, mode='bilinear', align_corners=False))
+        return self.out(x)
+
+class DualConvNeXtUNet(nn.Module):
+    def __init__(self, n_dec=2, asym=False, pretrained=True, feat_drop=0.3, evidential=False):
+        super().__init__()
+        import torchvision
+        w = torchvision.models.ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None
+        c = torchvision.models.convnext_tiny(weights=w)
+        self.s1 = nn.Sequential(c.features[0], c.features[1])  # /4, 96
+        self.s2 = nn.Sequential(c.features[2], c.features[3])  # /8, 192
+        self.s3 = nn.Sequential(c.features[4], c.features[5])  # /16, 384
+        self.s4 = nn.Sequential(c.features[6], c.features[7])  # /32, 768
+        self.n_dec = n_dec; self.evidential = evidential
+        self.d1 = _ConvNeXtDecoder('tconv', nc=2 if evidential else 1)
+        if n_dec == 2:
+            self.d2 = _ConvNeXtDecoder('bilinear', attn=asym, drop=feat_drop if asym else 0.0, nc=1)
+    def encoder_params(self):
+        return [p for m in (self.s1, self.s2, self.s3, self.s4) for p in m.parameters()]
+    def decoder_params(self):
+        return [p for n, p in self.named_parameters() if n.startswith('d')]
+    def forward(self, x):
+        f1 = self.s1(x); f2 = self.s2(f1); f3 = self.s3(f2); f4 = self.s4(f3)
+        f = [f1, f2, f3, f4]
+        a = self.d1(f)
+        return (a, self.d2(f)) if self.n_dec == 2 else (a, a)
+
 def build_model(cfg):
     if cfg['arch'] == 'scratch': return ScratchDualUNet()
+    if cfg['arch'] == 'convnext_tiny':
+        return DualConvNeXtUNet(n_dec=1 if cfg['mode'] == 'supervised' else 2, asym=cfg['asym'],
+                                pretrained=cfg['pretrained'], feat_drop=cfg['feat_drop'],
+                                evidential=cfg.get('evidential', False))
     return DualResUNet(n_dec=1 if cfg['mode'] == 'supervised' else 2, asym=cfg['asym'],
                        pretrained=cfg['pretrained'], feat_drop=cfg['feat_drop'],
                        evidential=cfg.get('evidential', False))
