@@ -41,6 +41,12 @@ DEFAULT_CFG = dict(
     use_uncertainty=False,  # M2: trọng số w = exp(-beta*|p1-p2|) lấy từ Teacher
     unc_mode='l1',          # 'l1' | 'hard' (loại top unc_drop_frac) | 'jsd' (KL đối xứng) | 'comb' (L1 + Entropy)
     unc_drop_frac=0.10,     # tỷ lệ pixel loại cứng khi unc_mode='hard'
+    # --- cờ nâng cấp DCPA-Ours V2 (mặc định tắt để tương thích ngược 100%) ---
+    teacher_eval=False,     # V2-a: Teacher sinh nhãn giả ở chế độ eval() (tắt dropout)
+    teacher_tta_flip=False, # V2-b: 2 view Teacher = ảnh gốc + ảnh lật ngang (lật ngược kết quả lại)
+    unc_norm_batch=False,   # V2-c: chuẩn hoá u theo phân vị 95% của batch chống sập M2
+    beta_norm=1.0,          # hệ số suy giảm trên u chuẩn hoá (w = exp(-beta_norm * u/u_p95))
+    boundary_weight=0.0,    # V2-c: tăng trọng số dải biên tổn thương (0.0 = tắt)
     # --- huấn luyện ---
     iters=15000, bs_l=12, bs_u=12,
     optim='adamw', lr=2e-4, enc_lr_mult=0.3, wd=1e-4, momentum=0.9,
@@ -67,6 +73,11 @@ PRESETS = {
     'ours_bcp':      dict(use_bcp=True, use_uncertainty=True, asym=True, unsup_bce=0.5, pretrain_iters=1500),
     # Bước 7 (Evidential-DCPA theo EVIL CBM'24 — Q1)
     'evid_dcpa':     dict(use_cutmix=True, use_uncertainty=True, asym=True, evidential=True, beta=4.0),
+    # Bước 9 (DCPA-Ours V2 ablation cộng dồn trên ResNet34)
+    'ours_v2a':      dict(use_cutmix=True, use_uncertainty=True, asym=True, teacher_eval=True),
+    'ours_v2b':      dict(use_cutmix=True, use_uncertainty=True, asym=True, teacher_eval=True, teacher_tta_flip=True),
+    'ours_v2c':      dict(use_cutmix=True, use_uncertainty=True, asym=True, teacher_eval=True, teacher_tta_flip=True,
+                          unc_norm_batch=True, beta_norm=1.0, boundary_weight=1.0),
 }
 
 def make_cfg(preset, **kw):
@@ -396,8 +407,20 @@ def compute_unc_weight(p1, p2, cfg):
         thr = torch.quantile(flat, q, dim=1).view(-1, 1, 1, 1)
         w = (u <= thr).float()
     else:
-        w = torch.exp(-cfg['beta'] * u)
+        if cfg.get('unc_norm_batch', False):
+            q95 = torch.quantile(u.detach().flatten()[::7], 0.95).clamp_min(1e-4)
+            u_s = (u / q95).clamp(0.0, 2.0)
+            w = torch.exp(-float(cfg.get('beta_norm', 1.0)) * u_s)
+        else:
+            w = torch.exp(-cfg['beta'] * u)
     return u, w
+
+def _boundary_band(mask, k=7):
+    """Dải biên tổn thương bằng morphological gradient (dilation - erosion)."""
+    pad = k // 2
+    dil = F.max_pool2d(mask, k, stride=1, padding=pad)
+    ero = -F.max_pool2d(-mask, k, stride=1, padding=pad)
+    return (dil - ero).clamp(0.0, 1.0)
 
 def sharpen(p, T):                                   # Eq.10
     a, b = p ** (1 / T), (1 - p) ** (1 / T); return a / (a + b + 1e-8)
@@ -584,7 +607,8 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
 
     for it in range(start, cfg['iters'] + 1):
         student.train()
-        if teacher is not None: teacher.train()
+        if teacher is not None:
+            teacher.eval() if cfg.get('teacher_eval', False) else teacher.train()
         xl, yl = [t.to(DEV, non_blocking=True) for t in next(dl_l)]
         _set_lr(opt, cfg, it)
 
@@ -609,10 +633,18 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
         else:
             xu = next(dl_u)[0].to(DEV, non_blocking=True)
             xl_hat = weak_aug(xl)
-            views = [weak_aug(xu) for _ in range(K)]
-            # ---- 1) nhãn giả + độ bất định từ TEACHER (trên view yếu) ----
-            with torch.no_grad(), ac():
-                outs = [teacher(v) for v in views]
+            # ---- 1) nhãn giả + độ bất định từ TEACHER (trên view yếu hoặc TTA flip) ----
+            if cfg.get('teacher_tta_flip', False):
+                xu_f = torch.flip(xu, [-1])
+                with torch.no_grad(), ac():
+                    a0, b0 = teacher(xu)
+                    a1, b1 = teacher(xu_f)
+                outs = [(a0, b0), (torch.flip(a1, [-1]), torch.flip(b1, [-1]))]
+                views = [xu, xu]
+            else:
+                views = [weak_aug(xu) for _ in range(K)]
+                with torch.no_grad(), ac():
+                    outs = [teacher(v) for v in views]
             ps, u_list, w_list = [], [], []
             for a, b in outs:
                 p1_t, p2_t, u_ev_t = _head_probs(a, b)
@@ -669,9 +701,12 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
                 L_sup = dice_loss(p, yl) + 0.5 * edl_digamma_loss(alpha1_l, yl, anneal=anneal) + 0.5 * wbce(pl2, yl)
             else:
                 p = (sig(a) + sig(b)) / 2
-                L_sup = dice_loss(p, yl) + wbce(p, yl)
+                bw = float(cfg.get('boundary_weight', 0.0))
+                w_sup = (1.0 + bw * _boundary_band(yl)) if bw > 0 else None
+                L_sup = dice_loss(p, yl, w_sup) + wbce(p, yl, w_sup)
             L_unsup, L_con = 0, 0
             n_mix = len(mixed)
+            bw = float(cfg.get('boundary_weight', 0.0))
             for xm, Y, Wm in mixed:
                 with ac(): a, b = student(xm)
                 if a.shape[1] == 2:
@@ -679,8 +714,9 @@ def train(cfg, data, run_dir, resume=True, report_fn=None, verbose=True):
                     lu = dice_loss(p, Y, Wm) + 0.25 * edl_digamma_loss(alpha1_u, Y, Wm, anneal=anneal)
                 else:
                     p1, p2 = sig(a), sig(b); p = (p1 + p2) / 2
-                    lu = dice_loss(p, Y, Wm)
-                    if cfg['unsup_bce'] > 0: lu = lu + cfg['unsup_bce'] * wbce(p, Y, Wm)
+                    w_u = Wm * (1.0 + 0.5 * bw * _boundary_band(Y)) if bw > 0 else Wm
+                    lu = dice_loss(p, Y, w_u)
+                    if cfg['unsup_bce'] > 0: lu = lu + cfg['unsup_bce'] * wbce(p, Y, w_u)
                 L_unsup = L_unsup + lu / n_mix
                 s1, s2 = sharpen(p1.detach(), T), sharpen(p2.detach(), T)
                 L_con = L_con + (F.mse_loss(p1, s2) + F.mse_loss(p2, s1)) / n_mix

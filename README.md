@@ -15,6 +15,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `06_bcp_dcpa/` | `06a` BCP vs DCPA-Ours+BCP (10%) | **Bước 6** — đối chứng BCP (CVPR'23) 2 chiều với DCPA-Ours ở 10% nhãn |
 | `07_evidential_dcpa/` | `07_evidential_dcpa_10pct` | **Bước 7** — Evidential-DCPA (ghép EVIL CBM'24 Q1 vào DCPA-Ours, 10% nhãn) |
 | `08_convnext_backbone/` | `08_convnext_backbone_10pct` | **Bước 8** — Thí nghiệm độc lập Backbone (`ConvNeXt-Tiny`: Supervised vs DCPA-Ours, 10% nhãn) |
+| `09_dcpa_v2/` | `09_dcpa_v2_ablation_10pct` | **Bước 9** — DCPA-Ours V2 ablation cộng dồn (`V2-a` Teacher eval, `V2-b` TTA Flip, `V2-c` Norm u + Boundary) |
 | `tools/` | `gen_notebooks.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
@@ -38,6 +39,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 6. Cuối cùng chạy **`05e_evaluate_test_ph2.ipynb`** (ISIC 2018 + PH2) và **`05g_evaluate_isic2016_2017.ipynb`** (ISIC 2016 + 2017).
 7. *(Mở rộng Q1)* `07_evidential_dcpa/07_evidential_dcpa_10pct.ipynb`: thử nghiệm **Evidential-DCPA** (EVIL CBM'24) ở 10% nhãn và so sánh trực tiếp Dice + AUROC bất định 1 lượt.
 8. *(Mở rộng Backbone-Agnostic)* `08_convnext_backbone/08_convnext_backbone_10pct.ipynb`: chạy 2 run `Supervised` vs `DCPA-Ours` trên backbone **`ConvNeXt-Tiny`** ở 10% nhãn.
+9. *(Nâng cấp thuật toán V2)* `09_dcpa_v2/09_dcpa_v2_ablation_10pct.ipynb`: ablation cộng dồn `V2-a / V2-b / V2-c` trên `ResNet34` (10% nhãn).
 
 ## Ma trận kết quả cần có
 
