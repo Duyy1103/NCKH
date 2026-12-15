@@ -32,7 +32,10 @@ DEFAULT_UMV2_CFG = dict(
     iters=8000, bs_l=8, bs_u=8,
     enc_lr=5e-6, dec_lr=2e-4, wd=0.01,
     ema=0.996,
-    tau=0.90,                   # ngưỡng tin cậy nhãn giả (confidence threshold)
+    tau=0.90,                   # ngưỡng tin cậy nhãn giả (chỉ dùng khi use_soft_unc=False)
+    use_soft_unc=False,         # 11b: thay ngưỡng cứng tau bằng lọc mềm w = exp(-beta * u) từ Complementary Dropout
+    beta=6.0,                   # hệ số lọc bất định mềm (u = 0.5*|p_c1-p_c2| + 0.5*Entropy/ln2)
+    lab_cutmix=False,           # 11b: CutMix đồng bộ ảnh có nhãn (w=1.0) vào ảnh chưa nhãn (w=w_U) như M1
     cutmix_prob=0.5,
     unsup_w=1.0,
     rampup_iters=1000,
@@ -318,19 +321,43 @@ def train_unimatch_v2(cfg, data, run_dir, resume=True, verbose=True):
             L_unsup_val = 0.0
         else:
             xu = next(dl_u)[0].to(DEV, non_blocking=True)
-            # 1) EMA Teacher dự đoán trên view yếu xu -> nhãn giả + bản đồ tin cậy
-            with torch.no_grad(), ac():
-                out_w, _ = teacher(xu)
-            pw = sig(out_w)
-            yw = (pw >= 0.5).float()
-            conf_w = torch.maximum(pw, 1.0 - pw)
+            # 1) EMA Teacher dự đoán trên view yếu xu -> nhãn giả + trọng số tin cậy
+            if cfg.get('use_soft_unc', False):
+                with torch.no_grad(), ac():
+                    ow1, ow2 = teacher.forward_comp_dual(xu, xu, comp_drop=True)
+                pw1, pw2 = sig(ow1), sig(ow2)
+                pw = 0.5 * (pw1 + pw2)
+                yw = (pw >= 0.5).float()
+                u_comp = (pw1 - pw2).abs()
+                u_ent = L.binary_entropy(pw) / math.log(2.0)
+                u_map = 0.5 * u_comp + 0.5 * u_ent
+                wU = torch.exp(-float(cfg.get('beta', 6.0)) * u_map)
+            else:
+                with torch.no_grad(), ac():
+                    out_w, _ = teacher(xu)
+                pw = sig(out_w)
+                yw = (pw >= 0.5).float()
+                conf_w = torch.maximum(pw, 1.0 - pw)
+                wU = (conf_w >= tau).float()
 
             # 2) Hai luồng ảnh mạnh + CutMix đồng bộ
-            xs1, y1, c1 = cutmix_unlabeled_pair(strong_aug_umv2(xu), yw, conf_w, cfg['cutmix_prob'])
-            xs2, y2, c2 = cutmix_unlabeled_pair(strong_aug_umv2(xu), yw, conf_w, cfg['cutmix_prob'])
-            m1 = (c1 >= tau).float()
-            m2 = (c2 >= tau).float()
-            mask_ratio = 0.5 * (m1.mean().item() + m2.mean().item())
+            if cfg.get('lab_cutmix', False):
+                B_u, _, H_u, W_u = xu.shape
+                perm1 = torch.randperm(xl.size(0), device=DEV)
+                perm2 = torch.randperm(xl.size(0), device=DEV)
+                idx = torch.arange(B_u, device=DEV) % xl.size(0)
+                cm1 = L.cutmix_mask(B_u, H_u, W_u, cfg['cutmix_prob'], DEV)
+                cm2 = L.cutmix_mask(B_u, H_u, W_u, cfg['cutmix_prob'], DEV)
+                xs1 = strong_aug_umv2(xu) * (1 - cm1) + xl[perm1][idx] * cm1
+                y1  = yw * (1 - cm1) + yl[perm1][idx] * cm1
+                m1  = wU * (1 - cm1) + cm1
+                xs2 = strong_aug_umv2(xu) * (1 - cm2) + xl[perm2][idx] * cm2
+                y2  = yw * (1 - cm2) + yl[perm2][idx] * cm2
+                m2  = wU * (1 - cm2) + cm2
+            else:
+                xs1, y1, m1 = cutmix_unlabeled_pair(strong_aug_umv2(xu), yw, wU, cfg['cutmix_prob'])
+                xs2, y2, m2 = cutmix_unlabeled_pair(strong_aug_umv2(xu), yw, wU, cfg['cutmix_prob'])
+            mask_ratio = float(wU.mean().item())
 
             # 3) Student: supervised + dual-stream Complementary Dropout
             with ac():
