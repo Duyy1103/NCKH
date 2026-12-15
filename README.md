@@ -17,6 +17,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `08_convnext_backbone/` | `08_convnext_backbone_10pct` | **Bước 8** — Thí nghiệm độc lập Backbone (`ConvNeXt-Tiny`: Supervised vs DCPA-Ours, 10% nhãn) |
 | `09_dcpa_v2/` | `09_dcpa_v2_ablation_10pct` | **Bước 9** — DCPA-Ours V2 ablation cộng dồn (`V2-a` Teacher eval, `V2-b` TTA Flip, `V2-c` Norm u + Boundary) |
 | `10_effnetb3_backbone/` | `10_effnetb3_backbone_10pct_kaggle` | **Bước 10** — Thí nghiệm Backbone `EfficientNet-B3` (Supervised vs DCPA-Ours, 10% nhãn, chạy trên Kaggle/Colab) |
+| `11_unimatch_v2/` | `11a_unimatch_v2_dinov2s_10pct` | **Bước 11** — **UniMatch V2** (`DINOv2-Small` + `DPT` + `Complementary Dropout`, 10% nhãn, Colab/Kaggle) |
 | `tools/` | `gen_notebooks.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
@@ -42,6 +43,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 8. *(Mở rộng Backbone-Agnostic)* `08_convnext_backbone/08_convnext_backbone_10pct.ipynb`: chạy 2 run `Supervised` vs `DCPA-Ours` trên backbone **`ConvNeXt-Tiny`** ở 10% nhãn.
 9. *(Nâng cấp thuật toán V2)* `09_dcpa_v2/09_dcpa_v2_ablation_10pct.ipynb`: ablation cộng dồn `V2-a / V2-b / V2-c` trên `ResNet34` (10% nhãn).
 10. *(Backbone EfficientNet-B3 trên Kaggle)* `10_effnetb3_backbone/10_effnetb3_backbone_10pct_kaggle.ipynb`: chạy 2 run `Supervised` vs `DCPA-Ours` trên `EfficientNet-B3` (10% nhãn).
+11. *(Kiến trúc mới — Vision Foundation Model)* `11_unimatch_v2/11a_unimatch_v2_dinov2s_10pct.ipynb`: chạy `Supervised DINOv2-S + DPT` và **`UniMatch V2 (DINOv2-S + DPT)`** ở 10% nhãn (`252×252`).
 
 ## Ma trận kết quả cần có
 
