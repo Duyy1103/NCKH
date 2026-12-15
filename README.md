@@ -19,6 +19,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 | `10_effnetb3_backbone/` | `10_effnetb3_backbone_10pct_kaggle` | **Bước 10** — Thí nghiệm Backbone `EfficientNet-B3` (Supervised vs DCPA-Ours, 10% nhãn, chạy trên Kaggle/Colab) |
 | `11_unimatch_v2/` | `11a_unimatch_v2_dinov2s_10pct`, `11b_unimatch_v2_uw_dinov2s_10pct` | **Bước 11** — **UniMatch V2** (`DINOv2-Small` + `DPT` + `Complementary Dropout` & bản cải tiến lọc bất định mềm `UW`) |
 | `12_ham10000_eval/` | `12a_prepare_ham10000_clean`, `12b_evaluate_ham10000` | **Bước 12** — Lọc trùng 2 lớp (`image_id + lesion_id + dHash`) & đánh giá phân tầng 7 bệnh lý trên **HAM10000** |
+| `13_final_report/` | `13_final_master_report` | **Bước 13 (Chốt sổ)** — Tổng hợp 3 seed EffNet-B3, đủ 5 tập test, TTA, tốc độ 4 kiến trúc & xuất 5 hình 300 DPI |
 | `tools/` | `gen_notebooks.py`, `smoke_test.py` | Sinh notebook / chạy thử nhanh trên dữ liệu giả |
 
 ## Quy ước cố định
@@ -46,6 +47,7 @@ Tái hiện và cải tiến *Dual-Decoder Consistency via Pseudo-Labels Guided 
 10. *(Backbone EfficientNet-B3 trên Kaggle)* `10_effnetb3_backbone/10_effnetb3_backbone_10pct_kaggle.ipynb`: chạy 2 run `Supervised` vs `DCPA-Ours` trên `EfficientNet-B3` (10% nhãn).
 11. *(Kiến trúc mới — Vision Foundation Model)* `11_unimatch_v2/`: `11a` (`UniMatch V2` gốc) và `11b` (`UniMatch-V2-UW` lọc bất định mềm + CutMix có nhãn) trên `DINOv2-S` (10% nhãn).
 12. *(Đánh giá lâm sàng quy mô lớn)* `12_ham10000_eval/`: `12a` lọc trùng 2 lớp + đóng gói `.npz`, sau đó `12b` xuất bảng tổng thể, phân tầng 7 bệnh lý (Ác tính vs Lành tính) và vị trí cơ thể trên **HAM10000**.
+13. *(Chốt sổ báo cáo & Hình 300 DPI)* `13_final_report/13_final_master_report.ipynb`: tổng hợp 3 seed EffNet-B3, hoàn thiện 5 tập test, đo tốc độ 4 kiến trúc cùng 1 GPU & xuất 5 hình 300 DPI.
 
 ## Ma trận kết quả cần có
 
